@@ -1,0 +1,7 @@
+bindings.ini
+bindings.ini.bak
+bindings.ini.tmp
+UE4SS.log
+SaveGames/
+*.zip
+*.dll

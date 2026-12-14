@@ -1,0 +1,8 @@
+﻿地渊珠宝匠快捷助手 v1
+请先退出游戏并完整解压，双击「安装.cmd」。安装成功后启动游戏即可。
+若未找到游戏，可将游戏目录拖到「安装.cmd」上重试。
+快捷收纳沿用游戏的材质保护规则，大块余料也能回收成材料。请先备份存档。
+停用时，退出游戏，在 GCMC/Binaries/Win64/ue4ss/Mods/mods.txt 中将 LapidaryQoL : 1 改成 LapidaryQoL : 0。
+手动安装时，在 GCMC/Binaries/Win64 中合并 files 里的 ue4ss 目录。若首次安装，需使用完整版并复制 dwmapi.dll，已有加载器时请勿覆盖。
+在 ue4ss/Mods/mods.txt 中添加一行 LapidaryQoL : 1。如果已经安装 UE4SS 4.0.0，只需复制 files/ue4ss/Mods/LapidaryQoL 文件夹到 ue4ss/Mods。
+框架来源 https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0
