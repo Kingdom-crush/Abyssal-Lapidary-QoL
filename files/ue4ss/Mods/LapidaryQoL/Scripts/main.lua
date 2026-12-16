@@ -30,6 +30,30 @@ local function context()
         or a.InManualIgnoreArrange or a.OreCraftBusy or not ok(a.SelectionOverlay) then return end
     return p,a,"store"
 end
+local dir=debug.getinfo(1,"S").source:match("^@(.+[\\/])")
+local function readLanguage()
+    local f=dir and io.open(dir.."../language.ini","r")
+    if not f then return "auto" end
+    local value=(f:read("*l") or ""):match("^%s*(%a+)%s*$")
+    f:close()
+    return (value=="zh" or value=="en") and value or "auto"
+end
+local language=readLanguage()
+-- Follow the in-game language on each UI action unless the user chose a fixed language.
+local function currentLanguage()
+    local lib=StaticFindObject("/Script/Engine.Default__KismetInternationalizationLibrary")
+    if not ok(lib) then return end
+    local lang=lib:GetCurrentLanguage()
+    if type(lang)~="string" then lang=lang:ToString() end
+    if lang=="" then return end
+    return lang:lower():sub(1,2)
+end
+local function ui(zh,en)
+    if language~="auto" then return language=="zh" and zh or en end
+    local success,lang=pcall(currentLanguage)
+    if success and lang then return lang=="zh" and zh or en end
+    return en
+end
 local function notice(p,s)
     log(s)
     if ok(p) then p:AddInform(FText(s),"LapidaryQoL",1,false,nil) end
@@ -158,7 +182,8 @@ local function observe()
                 local n=identify(v,lib)
                 if n>0 then changed=changed+1;num=num+n end
             end
-            notice(pp,("框选 %d 块，鉴定 %d 块，新增表面矿物 %d 处"):format(#cur,changed,num))
+            notice(pp,ui("框选 %d 块，鉴定 %d 块，新增表面矿物 %d 处",
+                "Selected %d | Identified %d | New deposits %d"):format(#cur,changed,num))
             return
         end
         if left>0 then later(110,function() step(left-1) end) end
@@ -167,89 +192,218 @@ local function observe()
     later(160,function() step(140) end)
 end
 
--- 1.0.6 checks TotalVoxelNum <= 50 in RecycleStoredWasteAfterSeparation.
--- The engine checks the original material map and credits each full map entry.
--- Only extend the post-separation event for a single Alt/F8 deposit.
-local function recycleLarge(v)
+-- 1.0.6 uses GetWholeVoxelNum() <= 50 and the full material map.
+-- Identification groups can lag behind separation. They are not the inventory.
+-- DT_MineralMaterial, 1.0.6. This only fills the gap while identification
+-- data is incomplete. It never overrides the game's material check.
+local motherRock={
+    [1]="SandStone",
+    [2]="Shale",
+    [3]="Marble",
+    [4]="Basalt",
+    [5]="Granite",
+    [6]="Ripplite",
+    [7]="Seastone",
+    [8]="Coral",
+    [9]="FrostRock",
+    [10]="FirmIce",
+    [11]="FleshRock",
+    [34]="Obsidian",
+    [39]="ManifoldResidue",
+    [41]="Limestone",
+    [60]="Quickstone",
+    [105]="Quartzite",
+    [106]="Gneiss",
+    [107]="Peridotite",
+    [108]="Corundumite",
+    [109]="Serpentinite",
+    [111]="Pallidbone",
+    [112]="StarDross",
+    [113]="Protoplasm",
+    [114]="Blackstone",
+    [115]="Azurebone",
+    [117]="Moltstone",
+    [118]="VasternityHide",
+    [119]="Stonebloom",
+    [120]="HardenedStonebloom",
+    [121]="DenseStonebloom",
+    [152]="ThawedSoil",
+}
+local function onlyMotherRock(d)
+    local counts=d.Map_IndexToVoxelNum
+    if not motherRock[d.Index_MaxVoxelNum] then return false end
+    if #counts==1 then return true end
+    -- Never infer the contents of a mixed piece from the largest component.
+    -- If this loader can't enumerate the map, wait for identification data.
+    local n,entries,valid=0,0,true
+    local success=pcall(function()
+        counts:ForEach(function(k,v)
+            local index,amount=k:get(),v:get()
+            if not motherRock[index] or amount<=0 then valid=false; return true end
+            n=n+amount
+            entries=entries+1
+        end)
+    end)
+    return success and valid and entries==#counts and n==d.TotalVoxelNum
+end
+
+local function eligibleWaste(v)
     if not ready(v) or not v.InStorage or not ok(v.CurrentStorageMgr)
-        or v.AsWorkbenchTarget or v.AsGood or not v.AchievementPlayerOwned
-        or v.DestructionSealed or ok(v.DA_Item_Relic) or ok(v.RelicClass)
-        or v.SpawnedRelic~=false then return end
+        or v.AsWorkbenchTarget then return nil,"placement pending" end
+    if v.AsGood or not v.AchievementPlayerOwned or v.DestructionSealed then return nil,"ownership/seal" end
     local d=v["Output Data"]
     local total=d.TotalVoxelNum
-    if total<=50 or d.RelicSpawnNum~=0 or d.TotalAnomalyVariantVoxelNum~=0
-        or #d.Map_IndexToVoxelNum<1 or #d.ContinuousMineralVoxelGroups==0 then return end
+    if total<1 or #d.Map_IndexToVoxelNum<1 then return nil,"empty material map" end
+    if d.Index_MaxVoxelNum==58 then return nil,"HourBane" end
+    if d.TotalAnomalyVariantVoxelNum~=0 then return nil,"anomaly" end
+    if ok(v.DA_Item_Relic) or ok(v.RelicClass) or v.SpawnedRelic~=false or d.RelicSpawnNum~=0 then
+        return nil,"relic data"
+    end
+    local groups=d.ContinuousMineralVoxelGroups
     local seen=0
-    for i=1,#d.ContinuousMineralVoxelGroups do
-        local group=d.ContinuousMineralVoxelGroups[i]
+    for i=1,#groups do
+        local group=groups[i]
         local info=group.MineralIdentificationInfo
-        if info.bAnomalyVariant~=false or info.MineralName:ToString()=="HourBane" then return end
+        if info.bAnomalyVariant~=false or info.MineralName:ToString()=="HourBane" then
+            return nil,"special mineral"
+        end
         seen=seen+#group.VoxelPositions
     end
-    if seen~=total then return end
-    local relic,blocked={},{}
+    if seen~=total and not onlyMotherRock(d) then return nil,"groups pending" end
+    local relic,blocked,attached={},{},{}
     v:HaveRelicActorContained(relic)
     v:IsForbiddenDiscardOrSellByOreAttachObject(blocked)
-    if relic.Have~=false or blocked.Forbid~=false then return end
+    v:HaveOreAttachObjectContained(attached)
+    if relic.Have~=false or blocked.Forbid~=false or attached.Have~=false then return nil,"attached object" end
+    return d
+end
 
-    -- No timers or yields inside this scope. Restore even on a rejected call.
-    -- The original event handles attachments, protection, removal and rewards.
-    local key=id(v)
+local function recycleStored(v)
+    local d,why=eligibleWaste(v)
+    if not d then return why end
+    local total=d.TotalVoxelNum
+    -- The native event first removes the item, then credits the original map.
+    -- Do not call DiscardByPlayer or credit materials separately.
     local success,reason=pcall(function()
-        d.TotalVoxelNum=50
-        if d.TotalVoxelNum==50 then v:RecycleStoredWasteAfterSeparation() end
+        if total>50 then d.TotalVoxelNum=50 end
+        if d.TotalVoxelNum>50 then error("voxel limit unchanged") end
+        v:RecycleStoredWasteAfterSeparation()
     end)
-    if ok(d) and d.TotalVoxelNum==50 then d.TotalVoxelNum=total end
+    if total>50 and ok(d) and d.TotalVoxelNum==50 then d.TotalVoxelNum=total end
     if not success then error(reason) end
-    log("native recycle check "..key.." voxels="..total)
+    return "submitted"
 end
 
 local depositSerial=0
 local function snapshot(o,w)
     depositSerial=depositSerial+1
     local job={serial=depositSerial,source=id(o),bench=id(w),storage=id(w.OreStorage),
-        existing={},kind=ok(o.PDA_Ore) and id(o.PDA_Ore),total=o["Output Data"].TotalVoxelNum}
+        existing={},kind=ok(o.PDA_Ore) and id(o.PDA_Ore),total=o["Output Data"].TotalVoxelNum,
+        handled={},stable={},children={},accounted=0}
     for _,v in ipairs(FindAllOf("BP_VoxelWorldCtl_C") or {}) do
         if ok(v) then job.existing[id(v)]=true end
     end
     return job
 end
-local function finish(job,tries)
-    if job.serial~=depositSerial or job.done then return end
-    local function retry()
-        if tries>0 then later(220,function() finish(job,tries-1) end) end
-    end
-    local _,w,k=context()
-    if not k then return retry() end
-    if k=="store" then
-        if w.SelectionOverlay:IsSelectionGestureActive() or #selection(w)>0 then return end
-        w=w.Workbench
-    end
-    if not ok(w) or id(w)~=job.bench or not ok(w.OreStorage) or id(w.OreStorage)~=job.storage then return end
-    if ok(w.CurrentVoxelWorldCtl) then
-        if id(w.CurrentVoxelWorldCtl)==job.source then retry() end
-        return
-    end
-    local pieces,amount={},0
+
+local function checkResult(submitted)
+    local remaining={}
     for _,v in ipairs(FindAllOf("BP_VoxelWorldCtl_C") or {}) do
-        if ok(v) and (id(v)==job.source or
-            (job.kind and not job.existing[id(v)] and v.AchievementPlayerSeparated
-                and ok(v.PDA_Ore) and id(v.PDA_Ore)==job.kind)) then
-            if not ready(v) then return retry() end
-            if v.InStorage and ok(v.CurrentStorageMgr) then
-                amount=amount+v["Output Data"].TotalVoxelNum
-                pieces[#pieces+1]=v
+        if ok(v) and submitted[id(v)] and v.InStorage and ok(v.CurrentStorageMgr) then
+            remaining[id(v)]=true
+        end
+    end
+    for key,desc in pairs(submitted) do
+        log((remaining[key] and "still stored " or "left storage ")..desc)
+    end
+end
+
+local function finish(job,tries)
+    if job.serial~=depositSerial then return end
+    local function retry(why)
+        if tries>0 then later(180,function() finish(job,tries-1) end)
+        else log("deposit end "..job.source.." "..why) end
+    end
+    -- UI focus can move to storage or another ore before separation completes.
+    -- Resolve actors afresh, and never keep UE object handles across timers.
+    local p=FindFirstOf("BP_GCMCPlayerController_C")
+    if not ok(p) or not ok(p.Pawn) then return retry("no player") end
+    local a=p.Pawn
+    if class(a)=="BP_OreStorage_C" then
+        if id(a)~=job.storage then return end
+        if a.StorageState~=0 or a.InDrag or a.bQuickDiscardMode or a.bOreInspectionActive or a.OreCraftBusy
+            or not ok(a.SelectionOverlay) or a.SelectionOverlay:IsSelectionGestureActive()
+            or #selection(a)>0 then return retry("storage busy") end
+    elseif class(a)=="BP_Workbench_C" then
+        if id(a)~=job.bench or not ok(a.OreStorage) or id(a.OreStorage)~=job.storage then return end
+    else return retry("away") end
+    local gs=StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    if not ok(gs) or gs:IsGamePaused(p) then return retry("paused") end
+    local pieces,amount={},0
+    local waiting=false
+    local all=FindAllOf("BP_VoxelWorldCtl_C") or {}
+    for _,v in ipairs(all) do
+        if ok(v) and id(v)==job.source then
+            local children=v.WorldCtls_Separating
+            if children and (v.WorldSeparating or v.StorageSeparationActive) then
+                for i=1,#children do
+                    local child=children[i]
+                    if ok(child) and not job.existing[id(child)] then job.children[id(child)]=true end
+                end
+            end
+            break
+        end
+    end
+    for _,v in ipairs(all) do
+        if ok(v) then
+            local key=id(v)
+            local mine=key==job.source or (not job.existing[key] and (job.children[key]
+                or (job.kind and v.AchievementPlayerSeparated and ok(v.PDA_Ore) and id(v.PDA_Ore)==job.kind)))
+            if mine and not job.handled[key] then
+                if not ready(v) or not v.InStorage or not ok(v.CurrentStorageMgr) or v.AsWorkbenchTarget then
+                    waiting=true
+                    job.stable[key]=nil
+                else
+                    local d=v["Output Data"]
+                    local n=d.TotalVoxelNum
+                    local sig=tostring(n).."/"..tostring(d.Index_MaxVoxelNum).."/"..tostring(#d.Map_IndexToVoxelNum)
+                    amount=amount+n
+                    if job.stable[key]==sig then pieces[key]=v else waiting=true end
+                    job.stable[key]=sig
+                end
             end
         end
     end
-    if amount==0 then return retry() end
-    if amount>job.total then log("Ambiguous deposit, skipping");return end
-    -- Small pieces may already have been reclaimed by vanilla.
-    if amount<job.total and tries>5 then return retry() end
-    job.done=true
-    for _,v in ipairs(pieces) do
-        guard(function() recycleLarge(v) end)
+    local found=amount+job.accounted
+    if found==0 then return retry("no stored pieces") end
+    if found>job.total then return retry("ambiguous return") end
+    -- Some fragments are already removed by the game. Don't require equality.
+    if (waiting or found<job.total) and tries>18 then return retry("settling") end
+    local submitted={}
+    local pending=waiting or (found<job.total and tries>12)
+    for key,v in pairs(pieces) do
+        if ok(v) and not job.handled[key] then
+            guard(function()
+                local d=v["Output Data"]
+                local n=d.TotalVoxelNum
+                local desc=key.." index="..d.Index_MaxVoxelNum.." "..(motherRock[d.Index_MaxVoxelNum] or "other")
+                    .." voxels="..n.." materials="..#d.Map_IndexToVoxelNum.." groups="..#d.ContinuousMineralVoxelGroups
+                job.handled[key]=true -- never repeat a partially executed event
+                local result=recycleStored(v)
+                if result=="submitted" then
+                    submitted[key]=desc
+                elseif tries>0 and (result=="placement pending" or result=="groups pending"
+                    or result=="empty material map" or result=="ownership/seal") then
+                    pending=true
+                    job.handled[key]=nil
+                    return
+                else log("kept "..desc.." reason="..result) end
+                job.accounted=job.accounted+n
+            end)
+        end
     end
+    if next(submitted) then later(550,function() checkResult(submitted) end) end
+    if pending then retry("unsettled or protected") end
 end
 
 local cooling=false
@@ -283,13 +437,12 @@ local function quick()
         log("deposit "..id(o))
         local job=ok(a.OreStorage) and snapshot(o,a)
         c:BndEvt__WBP_InfoClickOre_Button_PlaceInStorage_K2Node_ComponentBoundEvent_3_Click__DelegateSignature()
-        if job then later(480,function() finish(job,7) end) end
+        if job then later(150,function() finish(job,21) end) end
     end
     return true
 end
 
 -- Store only tool class names. Never execute the contents of the settings file.
-local dir=debug.getinfo(1,"S").source:match("^@(.+[\\/])")
 local settings=dir and (dir.."../bindings.ini")
 local function readKeys(path)
     local f=io.open(path,"r")
@@ -339,12 +492,38 @@ local function catalogue()
     end
     return tools
 end
+-- Short labels for the hotbar when the mod language differs from the game's.
+local toolNames={
+    Chisel={"凿子","Chisel"},Chisel_CurvedChisel={"弯凿","Gouge"},
+    Chisel_PointedChisel={"尖凿","Point chisel"},Chisel_Precision={"精密小凿","Fine chisel"},
+    Chisel_Shovel={"铲子","Shovel"},Chisel_Hammer={"锤子","Hammer"},
+    Chisel_HandDrill={"手钻","Hand drill"},Chisel_BevelKnife={"斜刃刀","Bevel knife"},
+    Chisel_NoduleDetectHammer={"探测锤","Probe hammer"},Plier={"钳子","Pliers"},
+    Whetstone={"磨刀石","Whetstone"},Blowtorch={"燃料喷枪","Blowtorch"},
+    MagnifyingGlass={"放大镜","Magnifier"},Camera={"相机","Camera"},
+    CopingSaw={"线锯","Coping saw"},CopingSaw_Separation={"分离锯","Parting saw"},
+    DebrisCleaner_Brush={"刷子","Brush"},DebrisCleaner={"清理器","Cleaner"},
+    DebrisRecycler={"碎屑回收器","Recycler"},Sprayer={"喷雾器","Sprayer"},
+    DesktopVacuum={"桌面吸尘器","Vacuum"},Sandpaper={"砂纸","Sandpaper"},
+    ProbeInspector={"探针","Probe"},RepairGreaseInjector={"修复注射器","Repair tool"},
+    ActivationDetector={"激活探测器","Detector"},PurificationStake={"净化桩","Purifier"},
+    Compass={"指南针","Compass"},RuneKnife={"符文刀","Rune knife"},
+    InjectorBase={"注射器","Injector"},CorruptionInjector={"腐化注射器","Injector"},
+    CorruptionDetector={"腐化探测器","Detector"},MiniTorch={"小型喷枪","Mini torch"},
+    Dynamite={"炸药","Dynamite"},Dynamite_Blue={"蓝色炸药","Blue charge"},
+    Dynamite_Purify={"净化炸药","Purifier"}
+}
 local function label(d,key)
-    if ok(d) then
+    local name=key:gsub("^BP_Tool_",""):gsub("_C$",""):gsub("_S$","")
+    local pair=toolNames[name]
+    local success,lang=pcall(currentLanguage)
+    local target=language=="auto" and (success and lang=="zh" and "zh" or "en") or language
+    if ok(d) and (not pair or (success and lang==target)) then
         local n=d.Name:ToString()
         if #n>0 then return n end
     end
-    return (key:gsub("^BP_Tool_",""):gsub("_C$",""):gsub("_"," "))
+    if pair then return pair[target=="zh" and 1 or 2] end
+    return (name:gsub("_"," "))
 end
 local function rgba(r,g,b,a) return {R=r,G=g,B=b,A=a or 1} end
 local gold=rgba(.96,.67,.29)
@@ -362,7 +541,7 @@ end
 -- display invalidates callbacks from the preceding panel, including its exit.
 local function moveBar(panel,anchor,t)
     reveal=t
-    anchor:SetPosition({X=0,Y=110-158*t})
+    anchor:SetPosition({X=0,Y=-110+158*t})
     panel:SetRenderOpacity(t)
 end
 local function animate(panel,anchor,from)
@@ -448,19 +627,20 @@ local function showBar(w,active,tools)
             box(x+19,32,6,12,c);box(x+22,41,5,7,c)
         end
         if i==0 or code then
-            local title=i==0 and "空手" or label(d,code)
-            local size=math.min(12,math.max(7,math.floor(54/(utf8.len(title) or 5))))
+            local title=i==0 and ui("空手","Empty hands") or label(d,code)
+            local budget=title:find("[^%z\1-\127]") and 54 or 99
+            local size=math.min(12,math.max(6,math.floor(budget/(utf8.len(title) or 5))))
             text(title,x+1,65,74,size,cream)
         else
             box(x+31,51,14,1,rgba(.34,.22,.14))
         end
         box(x,9,20,21,on and gold or rgba(.13,.08,.045))
-        text(i==0 and '·' or tostring(i%10),x,i==0 and 4 or 9,20,i==0 and 18 or 12,on and rgba(.025,.008,.002) or cream)
+        text(i==0 and '~' or tostring(i%10),x,9,20,12,on and rgba(.025,.008,.002) or cream)
     end
     local anchor=root:AddChildToCanvas(panel)
     activeBar=panel
-    anchor:SetAnchors({Minimum={X=.5,Y=1},Maximum={X=.5,Y=1}})
-    anchor:SetAlignment({X=.5,Y=1})
+    anchor:SetAnchors({Minimum={X=.5,Y=0},Maximum={X=.5,Y=0}})
+    anchor:SetAlignment({X=.5,Y=0})
     anchor:SetSize({X=width,Y=102});anchor:SetZOrder(90)
     animate(panel,anchor,from)
 end
@@ -468,22 +648,34 @@ end
 local function eligible(t,w)
     return ok(t) and not t.bHidden and t.CanBeMoveByWorkbench and t.BPWorkbench==w
 end
-local rest={}
+-- Workbench.GetClosestPositionOnToolPlane projects onto the horizontal tool
+-- surface. GetToolRestTransform applies the inverse PlacePivot afterwards.
+-- Keep only the footprint of the last shortcut pickup, never its height.
+local rest
+local function toolSurface(w)
+    local plane=w.ToolPlacePlane
+    if not ok(plane) then return end
+    return plane:K2_GetActorLocation().Z
+end
+local function returnPoint(w,h,held,z)
+    if rest and rest.tool==id(held) and rest.bench==id(w) then
+        return {X=rest.x,Y=rest.y,Z=z}
+    end
+    -- A mouse pickup has no recorded footprint. Use the station's drop point.
+    local point=w.TargetPoint_LeavePlaceTool
+    if not ok(point) then point=h:GetLeavePoint() end
+    if not ok(point) then return end
+    local pos=point:K2_GetComponentLocation()
+    return {X=pos.X,Y=pos.Y,Z=z}
+end
 -- Slot 0 denotes empty hands; the physical number 0 uses slot 10.
 local function emptyHand(w,h,held)
     if not ok(held) then return not h:IsHoldingTool() end
     if not h:IsHoldingTool() or h:IsToolSettling(held) then return false end
-    local dest=rest[id(held)]
-    if not dest then
-        -- Mouse pickup: use the station's own tool drop point.
-        local point=w.TargetPoint_LeavePlaceTool
-        if not ok(point) then point=h:GetLeavePoint() end
-        if not ok(point) then return false end
-        local pos=point:K2_GetComponentLocation()
-        dest={X=pos.X,Y=pos.Y,Z=pos.Z}
-    end
-    if not h:RequestRelease(1,dest) then return false end
-    rest={}
+    local z=toolSurface(w)
+    local dest=z and returnPoint(w,h,held,z)
+    if not dest or not h:RequestRelease(1,dest) then return false end
+    rest=nil
     log("empty hands")
     return true
 end
@@ -495,38 +687,42 @@ local function tool(i,bind)
     if h:IsRotatingTarget() or h:IsUseBlocked() or (h:GetState()~=1 and h:GetState()~=3) then return end
     local items=catalogue()
     if bind then
-        if not eligible(held,w) then notice(p,"请先拿起要绑定的工具");return end
+        if not eligible(held,w) then notice(p,ui("请先拿起要绑定的工具","Pick up a tool before binding it."));return end
         slots[i]=class(held)
         local saved=saveKeys()
         guard(function() showBar(w,i,items) end)
-        local msg=("已将 %s 绑定至快捷键 %d"):format(label(items[slots[i]],slots[i]),i%10)
-        notice(p,saved and msg or (msg.."（写入失败，仅本次有效）"))
+        local msg=ui("已将 %s 绑定至快捷键 %d","Bound %s to key %d"):format(label(items[slots[i]],slots[i]),i%10)
+        notice(p,saved and msg or (msg..ui("（写入失败，仅本次有效）"," (Couldn't save. Active for this session only.)")))
         return
     end
     if i==0 or (ok(held) and class(held)==slots[i]) then
         if emptyHand(w,h,held) then
             guard(function() showBar(w,0,items) end)
         else
-            notice(p,"暂时无法放下工具，请稍后再试")
+            notice(p,ui("暂时无法放下工具，请稍后再试","Can't put the tool down yet. Try again shortly."))
         end
         return
     end
     guard(function() showBar(w,i,items) end)
     if not slots[i] then return end
-    local back=ok(held) and rest[id(held)]
+    local z=toolSurface(w)
+    if not z then notice(p,ui("暂时无法定位工具放置面，请稍后再试","Can't find the work surface. Try again shortly."));return end
+    local back=ok(held) and returnPoint(w,h,held,z)
     for _,t in ipairs(FindAllOf("BP_Tool_C") or {}) do
         if eligible(t,w) and class(t)==slots[i] and not h:IsToolSettling(t) then
+            local pivot=t.PlacePivot
+            if not ok(pivot) then notice(p,ui("暂时无法定位工具，请稍后再试","Can't locate the tool. Try again shortly."));return end
+            local pos=pivot:K2_GetComponentLocation()
+            local saved={tool=id(t),bench=id(w),x=pos.X,y=pos.Y}
             h:CloseOreInfoCard()
-            local pos=t:K2_GetActorLocation()
-            local saved={X=pos.X,Y=pos.Y,Z=pos.Z}
-            if h:RequestPickUp(t,back or saved) then
-                rest={[id(t)]=saved}
+            if h:RequestPickUp(t,back or {X=saved.x,Y=saved.y,Z=z}) then
+                rest=saved
                 log("slot "..i.." -> "..slots[i])
             end
             return
         end
     end
-    notice(p,("%d 键对应的工具未摆在加工台上"):format(i%10))
+    notice(p,ui("%d 键对应的工具未摆在加工台上","The tool bound to key %d isn't on the workbench."):format(i%10))
 end
 
 local counter=0
@@ -556,7 +752,7 @@ for i=1,10 do
     onKey(48+(i%10),nil,function() tool(i,false) end)
     onKey(48+(i%10),{ModifierKey.CONTROL},function() tool(i,true) end)
 end
-onKey(0xC0,nil,function() tool(0,false) end) -- VK_OEM_3 (· / backtick, left of 1)
+onKey(0xC0,nil,function() tool(0,false) end) -- VK_OEM_3 (backtick, left of 1)
 onKey(Key.LEFT_MOUSE_BUTTON,{ModifierKey.ALT},request)
 onKey(Key.F8,nil,request)
 onKey(Key.F,nil,function() later(115,observe) end)
@@ -567,8 +763,8 @@ RegisterKeyBind(Key.F9,function()
             lastLens=nil; session=session+1; counter=counter+1; cooling=false; depositSerial=depositSerial+1
             if not enabled then removeBar() end
             local p=FindFirstOf("BP_GCMCPlayerController_C")
-            notice(p,enabled and "快捷助手已启用" or "快捷助手已暂停")
+            notice(p,enabled and ui("快捷助手已启用","Lapidary QoL enabled") or ui("快捷助手已暂停","Lapidary QoL paused"))
         end)
     end)
 end)
-log("v1 ready: OEM_3 / Alt+LMB / F8 / F / 1-0 / Ctrl+number / F9")
+log("v1.0.4 ready: language="..language.." OEM_3 / Alt+LMB / F8 / F / 1-0 / Ctrl+number / F9")
