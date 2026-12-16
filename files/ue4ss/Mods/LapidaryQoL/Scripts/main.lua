@@ -646,36 +646,69 @@ local function showBar(w,active,tools)
 end
 
 local function eligible(t,w)
-    return ok(t) and not t.bHidden and t.CanBeMoveByWorkbench and t.BPWorkbench==w
+    return ok(t) and not t.bHidden and not t.IsPhantom and t.CanBeMoveByWorkbench and t.BPWorkbench==w
 end
 -- Workbench.GetClosestPositionOnToolPlane projects onto the horizontal tool
 -- surface. GetToolRestTransform applies the inverse PlacePivot afterwards.
--- Keep only the footprint of the last shortcut pickup, never its height.
-local rest
+-- Keep only the pickup footprint, never the height of a moving tool.
+local rest,manual
 local function toolSurface(w)
     local plane=w.ToolPlacePlane
     if not ok(plane) then return end
     return plane:K2_GetActorLocation().Z
 end
-local function returnPoint(w,h,held,z)
-    if rest and rest.tool==id(held) and rest.bench==id(w) then
+local function footprint(w,t,surface)
+    if not ok(t.PlacePivot) then return end
+    local pos=t.PlacePivot:K2_GetComponentLocation()
+    if not (math.abs(pos.X)<1e8 and math.abs(pos.Y)<1e8) then return end
+    -- A tool taken out of the toolbox can start off the table.
+    if surface and not (math.abs(pos.Z-surface)<=3) then return end
+    return {tool=t:GetAddress(),bench=w:GetAddress(),x=pos.X,y=pos.Y}
+end
+local function matches(point,w,t)
+    return point and point.tool==t:GetAddress() and point.bench==w:GetAddress()
+end
+-- Capture the mouse pickup before the game moves the tool into the hand.
+-- A failed pickup must not overwrite the current tool's return position.
+local function rememberHeld(w,held)
+    if ok(held) and matches(manual,w,held) then rest,manual=manual,nil end
+end
+guard(function()
+    RegisterHook("/Script/GCMC.ToolHandlingComponent:RequestPickUp",function(ctx,target)
+        if not enabled then return end
+        guard(function()
+            local h,t=ctx:get(),target:get()
+            if not ok(h) or not ok(t) or t==h.HeldTool or not class(t):match("^BP_Tool_") then return end
+            local w=t.BPWorkbench
+            if not ok(w) or w.ToolHandling~=h or w.ReceptionTableState or not h:IsStationActive() then return end
+            rememberHeld(w,h.HeldTool)
+            manual=nil
+            if not ok(h.HeldTool) then rest=nil end
+            local z=toolSurface(w)
+            if z and eligible(t,w) and not h:IsToolSettling(t) then manual=footprint(w,t,z) end
+        end)
+    end)
+    log("pickup tracking registered")
+end)
+local function returnPoint(w,held,z)
+    rememberHeld(w,held)
+    if matches(rest,w,held) then
         return {X=rest.x,Y=rest.y,Z=z}
     end
-    -- A mouse pickup has no recorded footprint. Use the station's drop point.
-    local point=w.TargetPoint_LeavePlaceTool
-    if not ok(point) then point=h:GetLeavePoint() end
-    if not ok(point) then return end
-    local pos=point:K2_GetComponentLocation()
-    return {X=pos.X,Y=pos.Y,Z=z}
+end
+local function placeByHand(p)
+    notice(p,ui("请先用鼠标把工具放到桌面空位","Place the tool on a clear spot by hand first."))
 end
 -- Slot 0 denotes empty hands; the physical number 0 uses slot 10.
-local function emptyHand(w,h,held)
+local function emptyHand(p,w,h,held)
     if not ok(held) then return not h:IsHoldingTool() end
     if not h:IsHoldingTool() or h:IsToolSettling(held) then return false end
     local z=toolSurface(w)
-    local dest=z and returnPoint(w,h,held,z)
-    if not dest or not h:RequestRelease(1,dest) then return false end
-    rest=nil
+    if not z then return false end
+    local dest=returnPoint(w,held,z)
+    if not dest then placeByHand(p);return nil end
+    if not h:RequestRelease(1,dest) then return false end
+    rest,manual=nil,nil
     log("empty hands")
     return true
 end
@@ -685,6 +718,7 @@ local function tool(i,bind)
     local h=w.ToolHandling
     local held=h.HeldTool
     if h:IsRotatingTarget() or h:IsUseBlocked() or (h:GetState()~=1 and h:GetState()~=3) then return end
+    if ok(held)~=h:IsHoldingTool() or (ok(held) and h:IsToolSettling(held)) then return end
     local items=catalogue()
     if bind then
         if not eligible(held,w) then notice(p,ui("请先拿起要绑定的工具","Pick up a tool before binding it."));return end
@@ -696,9 +730,10 @@ local function tool(i,bind)
         return
     end
     if i==0 or (ok(held) and class(held)==slots[i]) then
-        if emptyHand(w,h,held) then
+        local released=emptyHand(p,w,h,held)
+        if released then
             guard(function() showBar(w,0,items) end)
-        else
+        elseif released==false then
             notice(p,ui("暂时无法放下工具，请稍后再试","Can't put the tool down yet. Try again shortly."))
         end
         return
@@ -707,22 +742,69 @@ local function tool(i,bind)
     if not slots[i] then return end
     local z=toolSurface(w)
     if not z then notice(p,ui("暂时无法定位工具放置面，请稍后再试","Can't find the work surface. Try again shortly."));return end
-    local back=ok(held) and returnPoint(w,h,held,z)
+    local back=ok(held) and returnPoint(w,held,z)
+    if ok(held) and not back then placeByHand(p);return end
     for _,t in ipairs(FindAllOf("BP_Tool_C") or {}) do
         if eligible(t,w) and class(t)==slots[i] and not h:IsToolSettling(t) then
-            local pivot=t.PlacePivot
-            if not ok(pivot) then notice(p,ui("暂时无法定位工具，请稍后再试","Can't locate the tool. Try again shortly."));return end
-            local pos=pivot:K2_GetComponentLocation()
-            local saved={tool=id(t),bench=id(w),x=pos.X,y=pos.Y}
+            local saved=footprint(w,t)
+            if not saved then notice(p,ui("暂时无法定位工具，请稍后再试","Can't locate the tool. Try again shortly."));return end
             h:CloseOreInfoCard()
             if h:RequestPickUp(t,back or {X=saved.x,Y=saved.y,Z=z}) then
-                rest=saved
+                rest,manual=saved,nil
                 log("slot "..i.." -> "..slots[i])
             end
             return
         end
     end
     notice(p,ui("%d 键对应的工具未摆在加工台上","The tool bound to key %d isn't on the workbench."):format(i%10))
+end
+
+-- Pick up an unreachable unbound tool without swapping or moving any others.
+-- Start nearest the old fallback point, then cycle after each manual drop.
+local recovered={}
+local function recover()
+    local p,w,k=context()
+    if k~="bench" or w.bToolUIHovered or w.Leaving or w.bTraceRestricted or ok(w.ActiveHouseUpgradeWidget) then return end
+    local h=w.ToolHandling
+    if h:IsHoldingTool() or ok(h.HeldTool) then placeByHand(p);return end
+    if h:GetState()~=1 or h:IsUseBlocked() or h:IsRotatingTarget() then return end
+    local z=toolSurface(w)
+    if not z then return end
+    local bound,list={},{}
+    for _,code in pairs(slots) do bound[code]=true end
+    local point=w.TargetPoint_LeavePlaceTool
+    local edge=ok(point) and point:K2_GetComponentLocation()
+    for _,t in ipairs(FindAllOf("BP_Tool_C") or {}) do
+        if eligible(t,w) and not bound[class(t)] and not h:IsToolSettling(t) then
+            local pos=footprint(w,t)
+            if pos then
+                local dist=edge and ((pos.x-edge.X)^2+(pos.y-edge.Y)^2) or 0
+                list[#list+1]={actor=t,pos=pos,dist=dist}
+            end
+        end
+    end
+    table.sort(list,function(a,b)
+        if a.dist==b.dist then return a.pos.tool<b.pos.tool end
+        return a.dist<b.dist
+    end)
+    local nextTool
+    for _,entry in ipairs(list) do
+        if not recovered[entry.pos.tool] then nextTool=entry;break end
+    end
+    if not nextTool then recovered={};nextTool=list[1] end
+    if not nextTool then
+        notice(p,ui("桌上没有可找回的未绑定工具","No unbound tools available on the workbench."))
+        return
+    end
+    h:CloseOreInfoCard()
+    local pos=nextTool.pos
+    recovered[pos.tool]=true
+    if h:RequestPickUp(nextTool.actor,{X=pos.x,Y=pos.y,Z=z}) then
+        rest,manual=nil,nil
+        placeByHand(p)
+    else
+        notice(p,ui("未能拿起工具，再按 Ctrl+F7 尝试下一个","Pickup failed. Press Ctrl+F7 to try the next tool."))
+    end
 end
 
 local counter=0
@@ -755,16 +837,17 @@ end
 onKey(0xC0,nil,function() tool(0,false) end) -- VK_OEM_3 (backtick, left of 1)
 onKey(Key.LEFT_MOUSE_BUTTON,{ModifierKey.ALT},request)
 onKey(Key.F8,nil,request)
+onKey(Key.F7,{ModifierKey.CONTROL},recover)
 onKey(Key.F,nil,function() later(115,observe) end)
 RegisterKeyBind(Key.F9,function()
     ExecuteInGameThread(function()
         guard(function()
             enabled=not enabled
             lastLens=nil; session=session+1; counter=counter+1; cooling=false; depositSerial=depositSerial+1
-            if not enabled then removeBar() end
+            if not enabled then rest,manual,recovered=nil,nil,{}; removeBar() end
             local p=FindFirstOf("BP_GCMCPlayerController_C")
             notice(p,enabled and ui("快捷助手已启用","Lapidary QoL enabled") or ui("快捷助手已暂停","Lapidary QoL paused"))
         end)
     end)
 end)
-log("v1.0.4 ready: language="..language.." OEM_3 / Alt+LMB / F8 / F / 1-0 / Ctrl+number / F9")
+log("v1.0.5 ready: language="..language.." OEM_3 / Alt+LMB / F8 / F / 1-0 / Ctrl+number / Ctrl+F7 / F9")

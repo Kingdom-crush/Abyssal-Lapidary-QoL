@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $utf = [Text.UTF8Encoding]::new($false,$true)
 $full = $false
 $payload = @{
-    'ue4ss\Mods\LapidaryQoL\Scripts\main.lua' = '28FA97E1D907F475541369D57C6A0429F0A63EBFE5105D854051FE088C830231'
+    'ue4ss\Mods\LapidaryQoL\Scripts\main.lua' = '12B1B2A1F1CCA9745F9B95D687968A57DE21847F065333F405A51E999C964609'
 }
 $main = 'ue4ss\Mods\LapidaryQoL\Scripts\main.lua'
 $loader = '21FAFB3E49958E2B16721D57D5C1AF3EFCAAAE6D91A430BB6124A67E80F5FB42'

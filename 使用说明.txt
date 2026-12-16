@@ -1,6 +1,7 @@
-﻿地渊珠宝匠快捷助手 v1.0.4
+﻿地渊珠宝匠快捷助手 v1.0.5
 请先退出游戏并完整解压，双击「安装.cmd」。按回车跟随游戏语言，输入 2 固定中文，输入 3 固定英文。安装成功后启动游戏即可。
 重新运行安装脚本即可切换语言，已保存的快捷键会保留。
+未绑定的工具卡在桌边时，在加工台空手按 Ctrl+F7 拿起一件，再用鼠标放到桌面空位。放下后再按可尝试下一件。
 若未找到游戏，可将游戏目录拖到「安装.cmd」上重试。
 快捷收纳沿用游戏的材质保护规则，大块余料也能回收成材料。请先备份存档。
 停用时，退出游戏，在 GCMC/Binaries/Win64/ue4ss/Mods/mods.txt 中将 LapidaryQoL : 1 改成 LapidaryQoL : 0。
@@ -12,6 +13,7 @@ Abyssal Lapidary QoL
 Back up your save and exit the game. Extract the entire ZIP and run the CMD file.
 Press Enter to match the game language, or enter 2 for Chinese or 3 for English.
 Run the installer again to switch languages. Your tool bindings are preserved.
+To retrieve a stuck unbound tool, press Ctrl+F7 with empty hands at the workbench. Place it on a clear spot with the mouse, then press Ctrl+F7 again to try the next tool.
 If the game is not found, drag its folder onto the CMD file.
 For manual installation, merge files/ue4ss into GCMC/Binaries/Win64. A first installation also needs dwmapi.dll from the Full ZIP. Keep existing loaders intact.
 Enable LapidaryQoL in ue4ss/Mods/mods.txt with one line reading LapidaryQoL : 1. Set it to 0 to disable the mod.
